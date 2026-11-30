@@ -10,8 +10,8 @@ extern "C" {
 #endif
 
 
-#include "sdCard_driver.h" /* SD card register-level drivers. */
-
+#include "sdCard_driver_v2.h" /* SD card register-level drivers. */
+//#include "sdCard_driver.h" /* SD card register-level drivers. */
 
 /* SD card to be used. */
 extern sdCard_instance_t sdCardDev;
@@ -19,7 +19,7 @@ extern sdCard_instance_t sdCardDev;
 
 
 /* Status of Disk Functions */
-typedef BYTE	DSTATUS;
+typedef BYTE DSTATUS;
 
 /* Results of Disk Functions */
 typedef enum {
