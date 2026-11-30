@@ -39,7 +39,6 @@
 #define MULTIPLE_BLOCK_WRITE_START_TOKEN (0xFCU) /* Send to card for each block in multiple block write. */
 #define MULTIPLE_BLOCK_WRITE_STOP_TOKEN  (0xFDU) /* Send to card to stop writing in multiple block write. */
 
-
 /* Arbitrary loop timeout. */
 #define RESPONSE_TIMEOUT (1000U)
 #define DATA_TIMEOUT (50000U)
@@ -48,8 +47,6 @@
 #define CMD_TOKEN_BYTE_LEN 	(6U)
 #define CMD_ARG_BYTE_LEN		(4U) /* 4-byte command argument. */
 #define DATA_TOKEN_WIDTH 	(512U) /* For SDHC and SDXC only. For SDSC, block length is set by CMD16. */
-
-
 
 /* Response width in Bytes. */
 #define R1_RESPONSE_WIDTH (1U)
@@ -116,7 +113,7 @@ typedef enum {
 	RD_CC_ERROR = 0X02, /* Internal card controller error. */
 	RD_CARD_ECC_FAILED = 0X04, /* Card internal ECC was applied but failed to correct the data.*/
 	RD_OUT_OF_RANGE_OR_CSD_OVERWRITE = 0X08, /* Address out of range. */
-} data_read_error_token_;
+} data_read_error_token_t;
 
 /* Bit label for responses. */
 /* R1 response. */
@@ -343,18 +340,19 @@ static uint8_t cardIsBusy(const sdCard_instance_t *dev) {
 
 
 uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
-	if(dev->spiHandle == NULL) {
-			return 1;
-	}
-
 	if(dev->initialized) {
 		return 0;
 	}
 
+	if(dev->spiHandle == NULL) {
+		return 1;
+	}
+
 	/* Check SPI communication state. */
 //	if(!(dev->getState(dev->spiHandle))) {
-//		return 0; /* Failure. SPI not initialized or ready for use. */
+//		return 1; /* Failure. SPI not initialized or ready for use. */
 //	}
+
 	/* Check endianness of system. This is for addressing purposes. */
 	uint16_t temp = 0x4321U;
 	isLittleEndian = *((uint8_t*)&temp) == 0x21U; /* LSB is at lowest address. */
