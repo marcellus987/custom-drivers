@@ -9,8 +9,13 @@
 #include <string.h>
 
 #define SD_DUMMY_BYTE	(0xFFU)
+#define SD_NOT_BUSY		(0xFFU)
 #define CMD_TEMPLATE		(0x40U) /* Command template: 0 1 ... 1 */
-#define R1_RETRY_COUNT 	(1000U)
+#define ONE_K			(1000U)
+#define TEN_K			(10000U)
+#define R1_RETRY_COUNT 	(TEN_K) /* Retry until CRC bit is cleared. */
+#define BUSY_SIGNAL_TIMEOUT (TEN_K) /* For CMD12. */
+#define READ_WRITE_RETRY_COUNT (TEN_K) /* Retry until start token is received. */
 
 /* The following are SD Card SPI command indices derived from SD Specification Part 1. */
 #define CMD0 	(0x00U) /* Resets the SD Memory Card. */
@@ -18,6 +23,7 @@
 #define CMD9 	(0x09U) /* Asks selected card to send its card-specific data. */
 #define CMD12	(0x0CU) /* Command to force card to stop transmission in multiple block operation. */
 #define CMD13 	(0x0DU) /* Asks the selected card to send its status register. */
+#define CMD16	(0x10U) /* Sets read and write block length in bytes. */
 #define CMD17 	(0x11U) /* Reads a single block of the size selected by SET_BLOCKLEN command. */
 #define CMD18	(0x12U) /* Continuously transfer data blocks from card to host until interrupted by CMD12. */
 #define CMD24 	(0x18U) /* Writes a block of the size selected by the SET_BLOCKLEN command. */
@@ -27,12 +33,11 @@
 #define ACMD41 	(0x29U) /* Sends host capacity support information and activates card's initialization process. */
 
 /* Start Block Tokens and 'Stop Tran' Token.*/
-#define SINGLE_BLOCK_WRITE_START_TOKEN  	(0xF7U)  /* Send to card for single block write. */
-#define SINGLE_BLOCK_READ_START_TOKEN   	(0xF7U)  /* Send to card for single block read. */
-#define MULTIPLE_BLOCK_READ_START_TOKEN 	(0xF7U)  /* Send to card for multiple block read. CMD12 is used to stop multiple block read.*/
+#define SINGLE_BLOCK_WRITE_START_TOKEN  	(0xFEU)  /* Send to card for single block write. */
+#define SINGLE_BLOCK_READ_START_TOKEN   	(0xFEU)  /* Send to card for single block read. */
+#define MULTIPLE_BLOCK_READ_START_TOKEN 	(0xFEU)  /* Send to card for multiple block read. CMD12 is used to stop multiple block read.*/
 #define MULTIPLE_BLOCK_WRITE_START_TOKEN (0xFCU) /* Send to card for each block in multiple block write. */
 #define MULTIPLE_BLOCK_WRITE_STOP_TOKEN  (0xFDU) /* Send to card to stop writing in multiple block write. */
-
 
 
 /* Arbitrary loop timeout. */
@@ -100,10 +105,18 @@ typedef struct {
  * CMD22 can be used to find the number of well-written blocks.
  * */
 typedef enum {
-	DATA_ACCEPTED = 0X05,
-	DATA_REJECTED_CRC_ERROR = 0X0B, /* Data rejected due to a CRC error. */
-	DATA_REJECTED_WRITE_ERROR = 0X0D /* Data rejected due to a Write error. */
-} data_response_t;
+	WR_DATA_ACCEPTED = 0X05,
+	WR_DATA_REJECTED_CRC_ERROR = 0X0B, /* Data rejected due to a CRC error. */
+	WR_DATA_REJECTED_WRITE_ERROR = 0X0D /* Data rejected due to a Write error. */
+} data_write_response_token_t;
+
+typedef enum {
+	RD_CLEAR = 0,
+	RD_UNKNOWN_ERROR = 0X01, /* A general or an unknown error occurred during the operation. */
+	RD_CC_ERROR = 0X02, /* Internal card controller error. */
+	RD_CARD_ECC_FAILED = 0X04, /* Card internal ECC was applied but failed to correct the data.*/
+	RD_OUT_OF_RANGE_OR_CSD_OVERWRITE = 0X08, /* Address out of range. */
+} data_read_error_token_;
 
 /* Bit label for responses. */
 /* R1 response. */
@@ -129,7 +142,7 @@ typedef enum {
 	R2_CARD_ECC_FAILED = 0X10, /* Card internal ECC was applied but failed to correct the data.*/
 	R2_WP_VIOLATION = 0X20, /*The command tried to write a write-protected block. */
 	R2_ERASE_PARAM = 0X40, /* An invalid selection for erase, sectors or groups. */
-	R2_CSD_OVERWRITE = 0X80,
+	R2_OUT_OF_RANGE_OR_CSD_OVERWRITE = 0X80, /* Address out of range. */
 	R2_FATAL_ERROR = 0X7F
 } r2_bit_label_t;
 
@@ -144,7 +157,7 @@ typedef enum {
 } CMDRESULT;
 
 /* Globals START. */
-
+uint8_t isLittleEndian;
 /* Globals END. */
 
 /***** Helper method declaration START. *****/
@@ -156,8 +169,9 @@ static uint16_t generateCRC16(const uint8_t* input, uint32_t size);
 //static void print_response(uint8_t* response, uint8_t size);
 static void buildCommand(command_token_t *cmdToken, uint8_t cmd, uint8_t *arg, uint8_t needCRC);
 static CMDRESULT sendCmd(const sdCard_instance_t *dev, command_token_t *cmdTok, uint8_t *r1, uint8_t *rem, uint8_t resLen);
-//static void parseAddress(uint8_t* dest, uint32_t address);
-
+static uint8_t cardIsBusy(const sdCard_instance_t *dev);
+static uint8_t checkReadCrc(uint8_t *data, uint8_t *expectedCrc);
+static uint8_t buildDataCrc(const uint8_t *data, uint32_t dataLen, uint8_t *dest, uint8_t destLen);
 /***** Helper method declaration END. *****/
 
 /***** Helper functions definition START. *****/
@@ -190,7 +204,7 @@ static uint8_t generateCRC7(const uint8_t* input, uint8_t size) {
 
 	/* Only need 7-bits. */
 	return (crc & 0x7F);
-} /* End of generateCRC7(). */
+} /* generateCRC7() END. */
 
 static uint16_t generateCRC16(const uint8_t* input, uint32_t size) {
 	uint16_t crc = 0;
@@ -216,7 +230,7 @@ static uint16_t generateCRC16(const uint8_t* input, uint32_t size) {
 	}
 
 	return crc;
-} /* End of generateCRC16(). */
+} /* generateCRC16() END. */
 
 static void buildCommand(command_token_t *cmdToken, uint8_t cmd, uint8_t *arg, uint8_t needCRC) {
 	cmdToken->msb = CMD_TEMPLATE | cmd;
@@ -235,11 +249,11 @@ static void buildCommand(command_token_t *cmdToken, uint8_t cmd, uint8_t *arg, u
 	else {
 		cmdToken->lsb = 0x01;
 	}
-}
+} /* buildCommand() END. */
 
 /* Sends command from host to card. */
 static CMDRESULT sendCmd(const sdCard_instance_t *dev, command_token_t *cmdTok, uint8_t *r1, uint8_t *rem, uint8_t resLen) {
-	if(dev == NULL || r1 == NULL || resLen < 1 || (rem == NULL && resLen > 1)) {
+	if((dev == NULL) || (r1 == NULL) || (resLen < 1) || (rem == NULL && resLen > 1)) {
 		return PARAMETER_ERROR;
 	}
 
@@ -260,8 +274,8 @@ static CMDRESULT sendCmd(const sdCard_instance_t *dev, command_token_t *cmdTok, 
 		/* Get R1 response. */
 		dev->spiTransmitReceive(dev->spiHandle, dummyByte, r1, R1_RESPONSE_WIDTH);
 
-		/* Wait until CRC flag bit clears. */
-		if((*r1 & R1_COM_CRC_ERROR) == 0) {
+		/* Wait until valid R1 response and CRC flag bit clears. */
+		if(((*r1 & 0x80) == 0) && ((*r1 & R1_COM_CRC_ERROR) == 0)) {
 			/* Then, check if command is valid. */
 			if(*r1 & R1_ILLEGAL_COMMAND) { /* Invalid command. */
 				return ILLEGAL_CMD;
@@ -281,19 +295,69 @@ static CMDRESULT sendCmd(const sdCard_instance_t *dev, command_token_t *cmdTok, 
 	}
 
 	return CRC_ERROR; /* CRC flag never cleared even after multiple retries. */
-}
+} /* sendCmd() END. */
+
+static uint8_t checkReadCrc(uint8_t *data, uint8_t *expectedCrc) {
+	uint16_t genCrc = generateCRC16(data, DATA_TOKEN_WIDTH);
+
+	if(isLittleEndian) { /* Since CRC from card is MSB first. */
+		uint16_t temp = genCrc;
+		genCrc = ((temp & 0x00FFU) << 8) | ((temp &0xFF00U) >> 8);
+	}
+
+	return(memcmp(&genCrc, expectedCrc, sizeof(genCrc)));
+} /* checkReadCrc() END. */
+
+static uint8_t buildDataCrc(const uint8_t *data, uint32_t dataLen, uint8_t *dest, uint8_t destLen) {
+	if((data == NULL) || (dest == NULL) ||
+	   (dataLen < DATA_TOKEN_WIDTH) || (destLen < 2)) {
+		return 1;
+	}
+
+	uint16_t crc = generateCRC16(data, dataLen);
+	if(isLittleEndian) {
+		uint16_t temp = crc;
+		crc = ((temp & 0x00FFU) << 8) | ((temp &0xFF00U) >> 8);
+	}
+
+	memcpy(dest, &crc, 2);
+	return 0;
+} /* buildDataCrc() END. */
+
+static uint8_t cardIsBusy(const sdCard_instance_t *dev) {
+	uint8_t busyStatus = 0;
+	uint8_t dummyByte = SD_DUMMY_BYTE;
+	selectDev(dev);
+	/* Poll card for not busy status. Card pulls down MISO line while busy. */
+	for(int i = 0; i < BUSY_SIGNAL_TIMEOUT; ++i) {
+		dev->spiTransmitReceive(dev->spiHandle, &dummyByte, &busyStatus, 1);
+		if(busyStatus == SD_NOT_BUSY) {
+			break;
+		}
+	}
+	deselectDev(dev); /* CS pin HIGH. */
+	return (busyStatus != SD_NOT_BUSY);
+} /* cardIsBusy() END. */
 
 /***** Helper functions definition END. *****/
 
 
 uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 	if(dev->spiHandle == NULL) {
-			return 0;
+			return 1;
 	}
+
+	if(dev->initialized) {
+		return 0;
+	}
+
 	/* Check SPI communication state. */
 //	if(!(dev->getState(dev->spiHandle))) {
 //		return 0; /* Failure. SPI not initialized or ready for use. */
 //	}
+	/* Check endianness of system. This is for addressing purposes. */
+	uint16_t temp = 0x4321U;
+	isLittleEndian = *((uint8_t*)&temp) == 0x21U; /* LSB is at lowest address. */
 
 	/* Baud rate for initialization: <= 400KHz. */
 	dev->setBaudrate(dev->spiHandle, 1);
@@ -334,7 +398,7 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 	deselectDev(dev);
 
 	if((res != CMD_ACCEPTED) || ((r1 & R1_IN_IDLE) == 0)) {
-		return 0; /* Error: CRC error or illegal command or card not in idle. */
+		return 1; /* Error: CRC error or illegal command or card not in idle. */
 	}
 
 	/* Prepare CMD8. */
@@ -348,7 +412,7 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 
 		/* Error: Idle bit not set or check pattern incorrect or host voltage supply not supported. */
 		if((r7.cic[3] != checkPattern) || (r7.cic[2] != vhs)) {
-			return 0;
+			return 1;
 		}
 
 		/* Prepare initial CMD58. Initial cdm58 for VHS sanity check. */
@@ -359,12 +423,12 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 		deselectDev(dev);
 
 		if(res != CMD_ACCEPTED || ((r1 & R1_IN_IDLE) != 1)) {
-			return 0;
+			return 1;
 		}
 
 		/* For VHS sanity check. */
 		if((r3.ocr[1] | r3.ocr[2]) == 0) {
-			return 0;
+			return 1;
 		}
 
 		/* Wait until ACMD41 finishes initialization. */
@@ -377,7 +441,7 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 			deselectDev(dev);
 
 			if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE) != 1) {
-				return 0;
+				return 1;
 			}
 
 			/* Prepare ACMD41. */
@@ -388,7 +452,7 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 			deselectDev(dev);
 
 			if(res != CMD_ACCEPTED) {
-				return 0;
+				return 1;
 			}
 
 			if((r1 & R1_IN_IDLE) == 0) {
@@ -399,7 +463,7 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 
 		/* ACMD41 timeout. */
 		if(!initSuccess) {
-			return 0;
+			return 1;
 		}
 
 		/* Prepare final CMD58. This is for identifying card capacity. */
@@ -411,11 +475,11 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 		deselectDev(dev);
 
 		if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE)) { /* Should not be in idle at this point. */
-			return 0;
+			return 1;
 		}
 
 		if((r3.ocr[0] & 0x80U) == 0) { /* Power up bit should be set at this point. */
-			return 0;
+			return 1;
 		}
 
 		/* Power up done and CCS is valid. */
@@ -432,12 +496,12 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 		deselectDev(dev);
 
 		if(res != CMD_ACCEPTED || ((r1 & R1_IN_IDLE) != 1)) {
-			return 0;
+			return 1;
 		}
 
 		/* Check if any voltage range bit is set. */
 		if((r3.ocr[1] | r3.ocr[2]) == 0) {
-			return 0;
+			return 1;
 		}
 
 		/* Wait until ACMD41 finishes initialization. */
@@ -450,7 +514,7 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 			deselectDev(dev);
 
 			if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE) != 1) {
-				return 0;
+				return 1;
 			}
 
 			/* Prepare ACMD41. */
@@ -461,7 +525,7 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 			deselectDev(dev);
 
 			if(res != CMD_ACCEPTED) {
-				return 0;
+				return 1;
 			}
 
 			if((r1 & R1_IN_IDLE) == 0) {
@@ -471,7 +535,7 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 		}
 	}
 	else {
-		return 0; /* Failure due to CRC error or that card will is not in idle, or both. After CMD8. */
+		return 1; /* Failure due to CRC error or that card will is not in idle, or both. After CMD8. */
 	}
 
 	/* Add later: Checks for card lock and WP status. */
@@ -482,37 +546,252 @@ uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
 
 
 	dev->initialized = initSuccess;
-	return initSuccess;
-}
 
+	return 0; /* Success. */
+} /* xSd_Init() END.*/
 
-//uint8_t xSd_Init_v2(sdCard_instance_t *dev) {
-//	if(dev->spiHandle == NULL) {
-//			return 0;
-//	}
-//	/* Check SPI communication state. */
-////	if(!(dev->getState(dev->spiHandle))) {
-////		return 0; /* Failure. SPI not initialized or ready for use. */
-////	}
-//
-//	/* Set byte-ordering mode. */
-//	uint16_t temp = 0x4321U; /* AA is MSB and BB is LSB. */
-//	uint8_t lowerAddressValue = *(uint8_t*)&temp; /* Store the first byte of the 2-byte check value. */
-//	isLittleEndian = (lowerAddressValue == 0x21U);
-//
-//	/* Baud rate for initialization: <= 400KHz. */
-//	dev->setBaudrate(dev->spiHandle, 1);
-//
-//	/* Send 74-clock cycle dummy to ensure power is stable before sending first command. */
-//
-//}
-uint8_t xSd_Read_v2(const sdCard_instance_t *dev, uint32_t sector, uint8_t* buffer) {
+uint8_t xSd_Read_v2(const sdCard_instance_t *dev, uint32_t sector, uint32_t count, uint8_t* buffer) {
+	if((count == 0) || (dev == NULL) || (buffer == NULL)) {
+		return 1; /* Error. */
+	}
+
+	/* Ensure that address is MSB. */
+	if(isLittleEndian) {
+		uint32_t temp = sector;
+		sector = ((temp & 0xFF000000U) >> 24) | ((temp & 0x00FF0000U) >> 8) |
+				((temp & 0x000000FFU) << 24) | ((temp & 0x0000FF00U) << 8);
+	}
+	uint8_t address[4];
+	memcpy(address, &sector, CMD_ARG_BYTE_LEN);
+
+	command_token_t cmdTok;
+	r1_response_t r1;
+	CMDRESULT res;
+	uint8_t startTok;
+	uint8_t dataReady = 0;
+	uint8_t dummyByte[DATA_TOKEN_WIDTH];
+	uint8_t dataCrc[2]; /* 16-bit CRC. */
+
+	memset(dummyByte, SD_DUMMY_BYTE, DATA_TOKEN_WIDTH);
+
+	if(cardIsBusy(dev)) {
+		return 1;
+	}
+
+	if(dev->ccs == SDSC) {
+		/* Send CMD16 to set block length to fixed 512 bytes. */
+		buildCommand(&cmdTok, CMD16, (uint8_t[]) {0x00U, 0x00U, 0x02U, 0x00}, 1);
+		selectDev(dev); /* CS pin LOW. */
+		res = sendCmd(dev, &cmdTok, &r1, NULL, R1_RESPONSE_WIDTH);
+		deselectDev(dev); /* CS pin HIGH. */
+		if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE)) {
+			return 1;
+		}
+	}
+
+	if(cardIsBusy(dev)) {
+		return 1;
+	}
+
+	selectDev(dev); /* CS pin LOW. */
+	if(count == 1) { /* Single-block read command. */
+		buildCommand(&cmdTok, CMD17, address, 1);
+		res = sendCmd(dev, &cmdTok, &r1, NULL, R1_RESPONSE_WIDTH);
+		if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE) ||
+		   (r1 & R1_PARAMETER_ERROR) || (r1 & R1_ADDRESS_ERROR)) {
+			deselectDev(dev); /* CS pin HIGH. */
+			return 1;
+		}
+
+		/* Fetch start token from card. */
+		for(int i = 0; i < READ_WRITE_RETRY_COUNT; ++i) {
+			dev->spiTransmitReceive(dev->spiHandle, dummyByte, &startTok, 1);
+			if(startTok == SINGLE_BLOCK_READ_START_TOKEN) {
+				dataReady = 1;
+				break;
+			}
+		}
+
+		/* Fetch the 512-byte data block, if ready. */
+		if(dataReady) {
+			dev->spiTransmitReceive(dev->spiHandle, dummyByte, buffer, 512);
+			dev->spiTransmitReceive(dev->spiHandle, dummyByte, dataCrc, 2);
+
+			if(checkReadCrc(buffer, dataCrc) != 0) {
+				deselectDev(dev); /* CS pin HIGH. */
+				return 1;
+			}
+		}
+		else { /* Timeout for start token. */
+			/* Read error. Check which flag is set. For now, just return 1. */
+			deselectDev(dev); /* CS pin HIGH. */
+			return 1;
+		}
+	}
+	else { /* Multiple-block read command. */
+		buildCommand(&cmdTok, CMD18, address, 1);
+		res = sendCmd(dev, &cmdTok, &r1, NULL, R1_RESPONSE_WIDTH);
+		if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE) ||
+		   (r1 & R1_PARAMETER_ERROR) || (r1 & R1_ADDRESS_ERROR)) {
+			deselectDev(dev); /* CS pin HIGH. */
+			return 1;
+		}
+
+		/* Fetch multiple data blocks. */
+		for(int i = 0; i < count; ++i) {
+			buffer += (512 * i); /* Advance buffer pointer as necessary. */
+
+			/* Fetch start token from card. */
+			for(int i = 0; i < READ_WRITE_RETRY_COUNT; ++i) {
+				dev->spiTransmitReceive(dev->spiHandle, dummyByte, &startTok, 1);
+				if(startTok == MULTIPLE_BLOCK_READ_START_TOKEN) {
+					dataReady = 1;
+					break;
+				}
+			}
+
+			/* Fetch actual data block and its CRC. */
+			if(dataReady) {
+				dev->spiTransmitReceive(dev->spiHandle, dummyByte, buffer, 512);
+				dev->spiTransmitReceive(dev->spiHandle, dummyByte, dataCrc, 2);
+
+				if(checkReadCrc(buffer, dataCrc) != 0) {
+					deselectDev(dev); /* CS pin HIGH. */
+					return 1;
+				}
+			}
+			else { /* Timeout for start token. */
+				/* Read error. Check which flag is set. For now, just return 1. */
+				deselectDev(dev); /* CS pin HIGH. */
+				return 1;
+			}
+		}
+
+		/* Send STOP transmission command. */
+		buildCommand(&cmdTok, CMD12, NULL, 1);
+		res = sendCmd(dev, &cmdTok, &r1, NULL, R1_RESPONSE_WIDTH);
+		if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE) ||
+		   (r1 & R1_PARAMETER_ERROR) || (r1 & R1_ADDRESS_ERROR)) {
+			deselectDev(dev); /* CS pin HIGH. */
+			return 1;
+		}
+	}
+	deselectDev(dev); /* CS pin HIGH. */
+	return 0; /* Success. */
+} /* xSd_Read_v2() END.*/
+
+/* To do: For both read and write function, ensure there is a failure mechanism if timeout occurs. */
+uint8_t xSd_Write_v2(const sdCard_instance_t *dev, uint32_t sector, uint32_t count, const uint8_t* buffer) {
+	if((count == 0) || (dev == NULL) || (buffer == NULL)) {
+		return 1; /* Error. */
+	}
+
+	/* Ensure that address is MSB. */
+	if(isLittleEndian) {
+		uint32_t temp = sector;
+		sector = ((temp & 0xFF000000U) >> 24) | ((temp & 0x00FF0000U) >> 8) |
+				((temp & 0x000000FFU) << 24) | ((temp & 0x0000FF00U) << 8);
+	}
+
+	uint8_t address[4];
+	memcpy(address, &sector, CMD_ARG_BYTE_LEN);
+
+	CMDRESULT res;
+	command_token_t cmdTok;
+	r1_response_t r1;
+	uint8_t dummyByte = SD_DUMMY_BYTE;
+	uint8_t responseTok;
+	uint8_t startTok = SINGLE_BLOCK_WRITE_START_TOKEN;
+	uint8_t dataCrc[2]; /* 16-bit CRC. */
+	data_write_response_token_t dataWriteRes;
+
+//	MULTIPLE_BLOCK_WRITE_START_TOKEN
+//	MULTIPLE_BLOCK_WRITE_STOP_TOKEN
+
+	if(cardIsBusy(dev)) {
+		return 1;
+	}
+
+	if(dev->ccs == SDSC) {
+		/* Send CMD16 to set block length to fixed 512 bytes. */
+		buildCommand(&cmdTok, CMD16, (uint8_t[]) {0x00U, 0x00U, 0x02U, 0x00}, 1);
+		selectDev(dev); /* CS pin LOW. */
+		res = sendCmd(dev, &cmdTok, &r1, NULL, R1_RESPONSE_WIDTH);
+		deselectDev(dev); /* CS pin HIGH. */
+		if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE)) {
+			return 1;
+		}
+	}
+
+	if(cardIsBusy(dev)) {
+		return 1;
+	}
+
+	selectDev(dev); /* CS pin LOW. */
+	if(count == 1) { /* Single-block write. */
+		/* Send CMD24 single-block write command. */
+		buildCommand(&cmdTok, CMD24, address, 1);
+		res = sendCmd(dev, &cmdTok, &r1, NULL, R1_RESPONSE_WIDTH);
+		if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE)) {
+			deselectDev(dev); /* CS pin HIGH. */
+			return 1;
+		}
+
+		/* Build data crc. */
+		buildDataCrc(buffer, DATA_TOKEN_WIDTH, dataCrc, 2);
+		/* Send start token. */
+		dev->spiTransmit(dev->spiHandle, &startTok, 1);
+		/* Send actual data. */
+		dev->spiTransmit(dev->spiHandle, buffer, DATA_TOKEN_WIDTH);
+		/* Send data CRC16. */
+		dev->spiTransmit(dev->spiHandle, dataCrc, 2);
+
+		/* Fetch response until valid response format is received. */
+		for(int i = 0; i < READ_WRITE_RETRY_COUNT; ++i) {
+			dev->spiTransmitReceive(dev->spiHandle, &dummyByte, &responseTok, 1);
+
+			/* Bit 4 and 0. */
+			if(((responseTok & 0x10U) == 0) && ((responseTok & 0x01U) == 1)) {
+				break;
+			}
+		}
+
+		if(((responseTok & 0x10U) != 0) && ((responseTok & 0x01U) != 1)) {
+			deselectDev(dev); /* CS pin HIGH. */
+			return 1;
+		}
+
+		dataWriteRes = (responseTok & 0x1FU);
+
+		if(dataWriteRes == WR_DATA_ACCEPTED) {
+			/* Wait for card to finish programming accepted data. Card pulls down MISO line while busy. */
+			if(cardIsBusy(dev)) {
+				return 1;
+			}
+		}
+		else {
+#ifdef DEBUG_FAIL_WRITE
+			/* To be implemented in later versions. For now, just return 1 as failure. */
+			/* Get detailed cause of failure using CMD13. */
+			/* Get well written blocks using ACMD22 if necessary. */
+#endif /* DEBUG_FAIL_WRITE. */
+			deselectDev(dev); /* CS pin HIGH. */
+			return 1;
+		}
+	}
+	else { /* Multiple-block write. */
+		/* Send CMD25 multiple-block write command. */
+		buildCommand(&cmdTok, CMD25, address, 1);
+		res = sendCmd(dev, &cmdTok, &r1, NULL, R1_RESPONSE_WIDTH);
+		if((res != CMD_ACCEPTED) || (r1 & R1_IN_IDLE)) {
+			deselectDev(dev); /* CS pin HIGH. */
+			return 1;
+		}
+	}
+	deselectDev(dev); /* CS pin HIGH. */
 	return 0;
-}
-uint8_t xSd_Write_v2(const sdCard_instance_t *dev, uint32_t sector, const uint8_t* buffer) {
+} /* xSd_Write_v2() END.*/
 
-	return 0;
-}
 uint8_t xSd_Busy_v2(const sdCard_instance_t *dev) {
 
 	return 0;

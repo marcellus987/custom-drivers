@@ -50,8 +50,8 @@ typedef struct {
 
 
 uint8_t xSd_Init_v2(sdCard_instance_t *dev);
-uint8_t xSd_Read_v2(const sdCard_instance_t *dev, uint32_t sector, uint8_t* buffer);
-uint8_t xSd_Write_v2(const sdCard_instance_t *dev, uint32_t sector, const uint8_t* buffer);
+uint8_t xSd_Read_v2(const sdCard_instance_t *dev, uint32_t sector, uint32_t count, uint8_t* buffer);
+uint8_t xSd_Write_v2(const sdCard_instance_t *dev, uint32_t sector, uint32_t count, const uint8_t* buffer);
 uint8_t xSd_Busy_v2(const sdCard_instance_t *dev);
 
 /* MISC commands. */
